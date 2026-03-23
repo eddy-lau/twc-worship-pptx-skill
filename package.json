@@ -1,0 +1,7 @@
+{
+  "name": "twc-worship-pptx-skill",
+  "type": "module",
+  "dependencies": {
+    "pptxgenjs": "3.3.1"
+  }
+}
