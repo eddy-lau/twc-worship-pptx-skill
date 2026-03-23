@@ -676,13 +676,28 @@ async function addSong(pres, song, template, backgroundPath, aiOptions) {
 
   // Parse sections and generate slides
   const paragraphs = parseSectionedLyrics(convertedLyrics)
+  let verseCount = 0
   for (const para of paragraphs) {
-    const sectionLabel = para.section ? (SECTION_LABELS[para.section] || para.section) : ''
     const paraText = para.lines.join('\n').trim()
     if (!paraText) continue
 
-    // Split paragraph into slides respecting maxLinesPerSlide
-    const slides = parseLyricsToSlides(paraText, template)
+    let lyricsForSlides
+    if (para.section === 'verse' || para.section === null) {
+      // Verse: prepend verse number to first line (inline, no separate marker)
+      verseCount++
+      const paraLines = paraText.split('\n')
+      paraLines[0] = `${verseCount} ${paraLines[0]}`
+      lyricsForSlides = paraLines.join('\n')
+    } else {
+      // Chorus/bridge/etc: use section label as marker, no number
+      lyricsForSlides = paraText
+    }
+
+    const sectionLabel = (para.section && para.section !== 'verse')
+      ? (SECTION_LABELS[para.section] || para.section)
+      : ''
+
+    const slides = parseLyricsToSlides(lyricsForSlides, template)
     for (const slide of slides) {
       if (slide.type === 'lyrics' && slide.text) {
         addLyricsSlide(pres, slide.text, sectionLabel || slide.marker || '', template, backgroundPath)
