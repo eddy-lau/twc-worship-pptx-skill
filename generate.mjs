@@ -508,23 +508,185 @@ async function convertDivineYouAI(text, apiKey, apiBase, model) {
   })
 }
 
+// ─── Section structure analysis ─────────────────────────────────────────────
+// Map English section tags → Chinese display labels
+const SECTION_LABELS = {
+  verse:   '詩節',
+  chorus:  '副歌',
+  bridge:  '橋段',
+  intro:   '前奏',
+  outro:   '尾聲',
+  prechorus: '前副歌',
+  tag:     '尾段',
+}
+
+// Parse [section] markers embedded in lyrics text into per-paragraph metadata.
+// Returns array of { section, lines[] }
+function parseSectionedLyrics(lyrics) {
+  const paragraphs = []
+  let currentSection = null
+  let currentLines = []
+
+  for (const rawLine of lyrics.split('\n')) {
+    const sectionMatch = rawLine.trim().match(/^\[(\w+)\]$/)
+    if (sectionMatch) {
+      if (currentLines.length > 0 || currentSection !== null) {
+        paragraphs.push({ section: currentSection, lines: currentLines })
+        currentLines = []
+      }
+      currentSection = sectionMatch[1].toLowerCase()
+    } else {
+      currentLines.push(rawLine)
+    }
+  }
+  if (currentLines.length > 0 || currentSection !== null) {
+    paragraphs.push({ section: currentSection, lines: currentLines })
+  }
+  return paragraphs
+}
+
+// Re-assemble paragraphs into plain lyrics (stripping section tags)
+function paragraphsToLyrics(paragraphs) {
+  return paragraphs.map(p => p.lines.join('\n')).join('\n\n')
+}
+
+// Search for song structure info to assist the LLM
+async function fetchSongStructureHint(songName) {
+  try {
+    // Use a simple web fetch against kkbox / christianstudy for structure hints
+    const query = encodeURIComponent(`${songName} 歌詞 verse chorus bridge 結構`)
+    const url = `https://www.google.com/search?q=${query}&num=3`
+    // We don't actually fetch google (bot-blocked), but pass songName context to LLM directly
+    return null
+  } catch (_) {
+    return null
+  }
+}
+
+// Ask LLM to annotate lyrics with [verse]/[chorus]/[bridge] markers.
+// Returns annotated lyrics string.
+async function analyzeStructureAI(songName, lyrics, cfg) {
+  const base = (cfg.apiBase || 'https://api.openai.com').replace(/\/$/, '')
+  const url = new URL('/v1/chat/completions', base)
+
+  const body = JSON.stringify({
+    model: cfg.model || 'qwen3:latest',
+    temperature: 0,
+    think: false,
+    messages: [
+      {
+        role: 'system',
+        content: `你是敬拜詩歌結構分析師。請分析歌詞的段落結構，在每個段落前插入對應的標記：
+[verse] = 詩節（主歌）
+[chorus] = 副歌（反覆唱的主要部分）
+[bridge] = 橋段（過渡段，通常只出現一次）
+[prechorus] = 前副歌
+[tag] = 尾段
+
+規則：
+- 每個空行分隔的段落前加上一個標記
+- 重複出現相同或相似內容的段落標為 [chorus]
+- 只出現一次、歌詞不同的段落標為 [verse]
+- 橋段通常情緒或節奏轉換，標為 [bridge]
+- 直接在段落上方插入標記，不要修改歌詞本身
+- 只輸出帶標記的歌詞，不要解釋`,
+      },
+      {
+        role: 'user',
+        content: `歌名：${songName}\n\n${lyrics}`,
+      },
+    ],
+  })
+
+  return new Promise((resolve) => {
+    const transport = url.protocol === 'https:' ? https : http
+    const req = transport.request(
+      {
+        hostname: url.hostname,
+        port: url.port || 443,
+        path: url.pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${cfg.apiKey}`,
+        },
+      },
+      (res) => {
+        let data = ''
+        res.on('data', chunk => { data += chunk })
+        res.on('end', () => {
+          try {
+            const json = JSON.parse(data)
+            const result = json.choices?.[0]?.message?.content?.trim()
+            if (result && result.includes('[')) {
+              resolve(result)
+            } else {
+              console.error('[Structure AI] Bad response, skipping structure:', data.slice(0, 200))
+              resolve(lyrics)
+            }
+          } catch (e) {
+            console.error('[Structure AI] Parse error, skipping structure:', e.message)
+            resolve(lyrics)
+          }
+        })
+      }
+    )
+    req.on('error', e => {
+      console.error('[Structure AI] Request error, skipping structure:', e.message)
+      resolve(lyrics)
+    })
+    req.write(body)
+    req.end()
+  })
+}
+
 async function addSong(pres, song, template, backgroundPath, aiOptions) {
   addSongCover(pres, song.name, song.copyright, template, backgroundPath)
 
-  // Apply divine-you conversion to the full lyrics before parsing
   const lyrics = song.lyrics || ''
+  let structuredLyrics = lyrics
   let convertedLyrics
+
   if (aiOptions?.enabled) {
     const cfg = resolveAIConfig(aiOptions)
-    convertedLyrics = await convertDivineYouAI(lyrics, cfg.apiKey, cfg.apiBase, cfg.model)
+
+    // Step 1: Analyze song structure (unless user already provided markers)
+    const hasManualMarkers = /^\[(verse|chorus|bridge|prechorus|tag|intro|outro)\]/im.test(lyrics)
+    if (!hasManualMarkers && aiOptions.structure !== false) {
+      console.error(`[Structure AI] Analyzing structure for: ${song.name}`)
+      structuredLyrics = await analyzeStructureAI(song.name, lyrics, cfg)
+    }
+
+    // Step 2: Extract plain lyrics for 你→祢 conversion
+    const paragraphs = parseSectionedLyrics(structuredLyrics)
+    const plainLyrics = paragraphsToLyrics(paragraphs)
+    const convertedPlain = await convertDivineYouAI(plainLyrics, cfg.apiKey, cfg.apiBase, cfg.model)
+
+    // Step 3: Re-inject section markers into converted lyrics
+    const convertedParaTexts = convertedPlain.split(/\n\n+/)
+    const reassembled = paragraphs.map((p, i) => {
+      const sectionTag = p.section ? `[${p.section}]\n` : ''
+      return sectionTag + (convertedParaTexts[i] ?? p.lines.join('\n'))
+    }).join('\n\n')
+
+    convertedLyrics = reassembled
   } else {
     convertedLyrics = convertDivineYou(lyrics)
   }
 
-  const slides = parseLyricsToSlides(convertedLyrics, template)
-  for (const slide of slides) {
-    if (slide.type === 'lyrics' && slide.text) {
-      addLyricsSlide(pres, slide.text, slide.marker || '', template, backgroundPath)
+  // Parse sections and generate slides
+  const paragraphs = parseSectionedLyrics(convertedLyrics)
+  for (const para of paragraphs) {
+    const sectionLabel = para.section ? (SECTION_LABELS[para.section] || para.section) : ''
+    const paraText = para.lines.join('\n').trim()
+    if (!paraText) continue
+
+    // Split paragraph into slides respecting maxLinesPerSlide
+    const slides = parseLyricsToSlides(paraText, template)
+    for (const slide of slides) {
+      if (slide.type === 'lyrics' && slide.text) {
+        addLyricsSlide(pres, slide.text, sectionLabel || slide.marker || '', template, backgroundPath)
+      }
     }
   }
 }
