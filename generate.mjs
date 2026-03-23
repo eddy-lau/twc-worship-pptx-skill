@@ -1,4 +1,5 @@
 import fs from 'fs'
+import https from 'https'
 import PPTX from 'pptxgenjs'
 
 function readJSON(filePath) {
@@ -306,7 +307,6 @@ function addLyricsSlide(pres, text, marker, template, backgroundPath) {
   })
 }
 
-// addSong is defined later (with divine-you conversion)
 async function buildPpt(input, outPath) {
   const pres = new PPTX()
   pres.layout = 'LAYOUT_16x9'
@@ -321,6 +321,10 @@ async function buildPpt(input, outPath) {
 
   const songs = input.songs || []
 
+  // AI conversion options: read from input.aiConversion
+  // { enabled: true, apiKey: "sk-...", apiBase: "https://..." (optional) }
+  const aiOptions = input.aiConversion || null
+
   for (let i = 0; i < songs.length; i++) {
     const song = songs[i]
 
@@ -329,7 +333,7 @@ async function buildPpt(input, outPath) {
     const bgPath = song.backgroundImage ||
       WORSHIP_BACKGROUNDS[i % WORSHIP_BACKGROUNDS.length]
 
-    addSong(pres, song, template, bgPath)
+    await addSong(pres, song, template, bgPath, aiOptions)
   }
 
   const buf = await pres.write('nodebuffer')
@@ -374,12 +378,81 @@ function convertDivineYou(text) {
   return text.replace(/你(?!們)/g, '祢')
 }
 
-function addSong(pres, song, template, backgroundPath) {
+// ─── AI-powered Divine You conversion (Option 2) ────────────────────────────
+// Uses OpenAI-compatible API to convert 你→祢 with full context understanding.
+// Falls back to rule-based convertDivineYou() on error.
+async function convertDivineYouAI(text, apiKey, apiBase) {
+  if (!text || typeof text !== 'string') return text
+
+  const base = (apiBase || 'https://api.openai.com').replace(/\/$/, '')
+  const url = new URL('/v1/chat/completions', base)
+  const body = JSON.stringify({
+    model: 'gpt-4o-mini',
+    temperature: 0,
+    messages: [
+      {
+        role: 'system',
+        content: '你是繁體中文敬拜詩歌編輯。請將歌詞中所有指稱神（上帝、耶穌、天父）的「你」字替換為「祢」。不要修改其他文字，不要添加解釋。只需返回修改後的歌詞原文。',
+      },
+      {
+        role: 'user',
+        content: text,
+      },
+    ],
+  })
+
+  return new Promise((resolve) => {
+    const req = https.request(
+      {
+        hostname: url.hostname,
+        port: url.port || 443,
+        path: url.pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`,
+        },
+      },
+      (res) => {
+        let data = ''
+        res.on('data', (chunk) => { data += chunk })
+        res.on('end', () => {
+          try {
+            const json = JSON.parse(data)
+            const result = json.choices?.[0]?.message?.content?.trim()
+            if (result) {
+              resolve(result)
+            } else {
+              console.error('[AI conversion] Unexpected response, falling back:', data.slice(0, 200))
+              resolve(convertDivineYou(text))
+            }
+          } catch (e) {
+            console.error('[AI conversion] Parse error, falling back:', e.message)
+            resolve(convertDivineYou(text))
+          }
+        })
+      }
+    )
+    req.on('error', (e) => {
+      console.error('[AI conversion] Request error, falling back:', e.message)
+      resolve(convertDivineYou(text))
+    })
+    req.write(body)
+    req.end()
+  })
+}
+
+async function addSong(pres, song, template, backgroundPath, aiOptions) {
   addSongCover(pres, song.name, song.copyright, template, backgroundPath)
 
   // Apply divine-you conversion to the full lyrics before parsing
   const lyrics = song.lyrics || ''
-  const convertedLyrics = convertDivineYou(lyrics)
+  let convertedLyrics
+  if (aiOptions?.enabled && aiOptions?.apiKey) {
+    convertedLyrics = await convertDivineYouAI(lyrics, aiOptions.apiKey, aiOptions.apiBase)
+  } else {
+    convertedLyrics = convertDivineYou(lyrics)
+  }
 
   const slides = parseLyricsToSlides(convertedLyrics, template)
   for (const slide of slides) {
