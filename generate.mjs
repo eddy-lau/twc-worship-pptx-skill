@@ -26,6 +26,7 @@ const TEMPLATES = {
   top2: {
     name: '兩行文字在上方',
     maxLinesPerSlide: 2,
+    maxLinesPerSlideHard: 3,
     coverTitleY: '5%',
     masterTextY: '0%',
     lyricsBackgroundTransparency: 100,
@@ -62,7 +63,32 @@ function preprocessLines(lyrics) {
 }
 
 function shouldStartNewSlide(line, lineCount, template) {
-  return line.match(/^[\d副a-zA-Z]/) !== null || lineCount === template.maxLinesPerSlide
+  const hard = template.maxLinesPerSlideHard || template.maxLinesPerSlide
+  if (lineCount >= hard) return true
+  if (lineCount >= template.maxLinesPerSlide && line.match(/^[\d副a-zA-Z]/)) return true
+  return false
+}
+
+// Smart split: respects soft/hard limits and avoids orphan single lines.
+// For top2 (soft=2, hard=3): prefer 2-line slides, but allow 3 if it avoids a 1-line orphan.
+function splitParagraphIntoSlides(paraLines, template) {
+  const soft = template.maxLinesPerSlide
+  const hard = template.maxLinesPerSlideHard || soft
+  const slides = []
+  let i = 0
+  while (i < paraLines.length) {
+    const remaining = paraLines.length - i
+    // Would a soft-limit split leave exactly 1 orphan? Use hard limit instead.
+    if (remaining > soft && remaining <= hard + 1 && remaining - soft === 1 && hard >= soft + 1) {
+      // e.g. 3 lines remaining, soft=2, hard=3 → take all 3
+      slides.push(paraLines.slice(i, i + remaining))
+      i += remaining
+    } else {
+      slides.push(paraLines.slice(i, i + soft))
+      i += soft
+    }
+  }
+  return slides
 }
 
 function createLyricsSlide(text, template) {
@@ -697,11 +723,16 @@ async function addSong(pres, song, template, backgroundPath, aiOptions) {
       ? (SECTION_LABELS[para.section] || para.section)
       : ''
 
-    const slides = parseLyricsToSlides(lyricsForSlides, template)
-    for (const slide of slides) {
-      if (slide.type === 'lyrics' && slide.text) {
-        addLyricsSlide(pres, slide.text, sectionLabel || slide.marker || '', template, backgroundPath)
-      }
+    // Smart split into slide-sized chunks
+    const paraLines = lyricsForSlides.split('\n')
+    const chunks = splitParagraphIntoSlides(paraLines, template)
+    let isFirstChunk = true
+    for (const chunk of chunks) {
+      if (chunk.length === 0) continue
+      const slideText = chunk.join('\n')
+      // Only first chunk of a section gets the label; subsequent are unlabelled
+      addLyricsSlide(pres, slideText, isFirstChunk ? sectionLabel : '', template, backgroundPath)
+      isFirstChunk = false
     }
   }
 }
