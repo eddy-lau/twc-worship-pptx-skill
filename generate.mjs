@@ -1,5 +1,6 @@
 import fs from 'fs'
 import https from 'https'
+import http from 'http'
 import PPTX from 'pptxgenjs'
 
 function readJSON(filePath) {
@@ -378,17 +379,76 @@ function convertDivineYou(text) {
   return text.replace(/你(?!們)/g, '祢')
 }
 
+// ─── Resolve AI config from OpenClaw or input ───────────────────────────────
+// Priority: input.aiConversion.apiKey > skill config > Ollama local fallback
+function resolveAIConfig(inputAI) {
+  // 1. Explicit values in input JSON take priority
+  if (inputAI?.apiKey) {
+    return {
+      apiKey: inputAI.apiKey,
+      apiBase: inputAI.apiBase || 'https://api.openai.com',
+      model: inputAI.model || 'gpt-4o-mini',
+    }
+  }
+
+  // 2. Read from OpenClaw config: ~/.openclaw/openclaw.json skills.entries['twc-worship-pptx']
+  try {
+    const configPath = `${process.env.HOME}/.openclaw/openclaw.json`
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'))
+
+    // Check skill-specific config first
+    const skillCfg = config.skills?.entries?.['twc-worship-pptx']
+    if (skillCfg?.apiKey) {
+      return {
+        apiKey: skillCfg.apiKey,
+        apiBase: skillCfg.apiBase || 'https://api.openai.com',
+        model: skillCfg.model || 'gpt-4o-mini',
+      }
+    }
+
+    // Try to use the agent's configured model provider
+    const agentModel = config.agents?.list?.['0']?.model || ''  // e.g. "zai/glm-5"
+    const [providerName] = agentModel.split('/')
+    const provider = config.models?.providers?.[providerName]
+    if (provider?.apiKey) {
+      return {
+        apiKey: provider.apiKey,
+        apiBase: provider.baseUrl || 'https://api.openai.com',
+        model: agentModel.split('/')[1] || 'gpt-4o-mini',
+      }
+    }
+  } catch (_) {}
+
+  // 3. Env vars
+  const envKey = process.env.OPENAI_API_KEY || process.env.ZAI_API_KEY
+  if (envKey) {
+    return {
+      apiKey: envKey,
+      apiBase: process.env.OPENAI_BASE_URL || 'https://api.openai.com',
+      model: process.env.AI_MODEL || 'gpt-4o-mini',
+    }
+  }
+
+  // 4. Local Ollama fallback (no key needed)
+  return {
+    apiKey: 'ollama',
+    apiBase: 'http://127.0.0.1:11434',
+    model: 'qwen3:latest',
+  }
+}
+
 // ─── AI-powered Divine You conversion (Option 2) ────────────────────────────
 // Uses OpenAI-compatible API to convert 你→祢 with full context understanding.
 // Falls back to rule-based convertDivineYou() on error.
-async function convertDivineYouAI(text, apiKey, apiBase) {
+async function convertDivineYouAI(text, apiKey, apiBase, model) {
   if (!text || typeof text !== 'string') return text
 
   const base = (apiBase || 'https://api.openai.com').replace(/\/$/, '')
   const url = new URL('/v1/chat/completions', base)
   const body = JSON.stringify({
-    model: 'gpt-4o-mini',
+    model: model || 'gpt-4o-mini',
     temperature: 0,
+    think: false,
     messages: [
       {
         role: 'system',
@@ -402,7 +462,8 @@ async function convertDivineYouAI(text, apiKey, apiBase) {
   })
 
   return new Promise((resolve) => {
-    const req = https.request(
+    const transport = url.protocol === 'https:' ? https : http
+    const req = transport.request(
       {
         hostname: url.hostname,
         port: url.port || 443,
@@ -448,8 +509,9 @@ async function addSong(pres, song, template, backgroundPath, aiOptions) {
   // Apply divine-you conversion to the full lyrics before parsing
   const lyrics = song.lyrics || ''
   let convertedLyrics
-  if (aiOptions?.enabled && aiOptions?.apiKey) {
-    convertedLyrics = await convertDivineYouAI(lyrics, aiOptions.apiKey, aiOptions.apiBase)
+  if (aiOptions?.enabled) {
+    const cfg = resolveAIConfig(aiOptions)
+    convertedLyrics = await convertDivineYouAI(lyrics, cfg.apiKey, cfg.apiBase, cfg.model)
   } else {
     convertedLyrics = convertDivineYou(lyrics)
   }
